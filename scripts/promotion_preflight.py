@@ -13,8 +13,10 @@ import os
 import re
 import stat
 import subprocess
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import BinaryIO
 
 import yaml
 
@@ -28,12 +30,20 @@ class PromotionRejected(ValueError):
     pass
 
 
+def _nofollow_flag() -> int:
+    nofollow = getattr(os, "O_NOFOLLOW", None)
+    if os.name != "posix" or not isinstance(nofollow, int) or nofollow == 0:
+        raise PromotionRejected("descriptor-safe approval verification is unavailable")
+    return nofollow
+
+
 def _bytes(repo: Path, path: Path) -> bytes:
+    nofollow = _nofollow_flag()
     if not path.resolve().is_relative_to(repo.resolve()):
         raise PromotionRejected(f"path escapes repository: {path}")
     if path.is_symlink():
         raise PromotionRejected(f"symlink input: {path}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | nofollow
     try:
         fd = os.open(path, flags)
     except OSError as exc:
@@ -62,52 +72,68 @@ def _digest(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def _external_file(path: Path, repo: Path, *, root_owned: bool) -> bytes:
+def _external_file(path: Path, repo: Path, *, root_owned: bool) -> BinaryIO:
+    nofollow = _nofollow_flag()
+    if not Path("/dev/fd").is_dir():
+        raise PromotionRejected("descriptor-safe approval verification is unavailable")
     if path.is_symlink() or path.resolve().is_relative_to(repo.resolve()):
         raise PromotionRejected(f"approval material must be a regular file outside the repository: {path}")
     try:
-        info = path.stat()
+        # Nonblocking open lets fstat reject a substituted FIFO without hanging.
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | nofollow)
     except OSError as exc:
         raise PromotionRejected(f"missing approval material: {path}") from exc
-    if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE:
-        raise PromotionRejected(f"invalid approval material: {path}")
-    if root_owned and (info.st_uid != 0 or info.st_mode & 0o022):
-        raise PromotionRejected("allowed signers must be root-owned and not group/world writable")
-    return path.read_bytes()
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE:
+            raise PromotionRejected(f"invalid approval material: {path}")
+        if root_owned and (info.st_uid != 0 or info.st_mode & 0o022):
+            raise PromotionRejected("allowed signers must be root-owned and not group/world writable")
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def verify_approval(repo: Path, approval_path: Path, signature_path: Path,
                     signers_path: Path, expected: dict, *, root_owned: bool = True) -> tuple[str, str]:
     """Return the trusted signer and signed-byte digest after checking scope."""
-    raw = _external_file(approval_path, repo, root_owned=False)
-    _external_file(signature_path, repo, root_owned=False)
-    _external_file(signers_path, repo, root_owned=root_owned)
-    try:
-        approval = json.loads(raw)
-    except (ValueError, UnicodeError) as exc:
-        raise PromotionRejected("invalid approval JSON") from exc
-    if not isinstance(approval, dict) or set(approval) != set(expected) | {"issued_at", "expires_at", "reviewer_principal"}:
-        raise PromotionRejected("approval fields do not match the promotion contract")
-    if any(approval.get(key) != value for key, value in expected.items()):
-        raise PromotionRejected("approval does not bind these exact promotion inputs and targets")
-    if approval["reviewer_principal"] != PRINCIPAL:
-        raise PromotionRejected("approval has the wrong reviewer principal")
-    try:
-        issued = datetime.fromisoformat(approval["issued_at"].replace("Z", "+00:00"))
-        expires = datetime.fromisoformat(approval["expires_at"].replace("Z", "+00:00"))
-    except (AttributeError, ValueError) as exc:
-        raise PromotionRejected("invalid approval time") from exc
-    now = datetime.now(timezone.utc)
-    if issued.tzinfo is None or expires.tzinfo is None or issued > now or expires <= now or expires - issued > timedelta(days=30):
-        raise PromotionRejected("approval is stale or has an invalid validity window")
-    result = subprocess.run(
-        ["ssh-keygen", "-Y", "verify", "-f", str(signers_path), "-I", PRINCIPAL,
-         "-n", NAMESPACE, "-s", str(signature_path)],
-        input=raw, capture_output=True, check=False, timeout=10,
-    )
-    if result.returncode != 0:
-        raise PromotionRejected("human approval signature verification failed")
-    return PRINCIPAL, _digest(raw)
+    with ExitStack() as stack:
+        approval_file = stack.enter_context(_external_file(approval_path, repo, root_owned=False))
+        signature_file = stack.enter_context(_external_file(signature_path, repo, root_owned=False))
+        signers_file = stack.enter_context(_external_file(signers_path, repo, root_owned=root_owned))
+        raw = approval_file.read(MAX_FILE + 1)
+        if len(raw) > MAX_FILE:
+            raise PromotionRejected("oversized approval material")
+        try:
+            approval = json.loads(raw)
+        except (ValueError, UnicodeError) as exc:
+            raise PromotionRejected("invalid approval JSON") from exc
+        if not isinstance(approval, dict) or set(approval) != set(expected) | {"issued_at", "expires_at", "reviewer_principal"}:
+            raise PromotionRejected("approval fields do not match the promotion contract")
+        if any(approval.get(key) != value for key, value in expected.items()):
+            raise PromotionRejected("approval does not bind these exact promotion inputs and targets")
+        if approval["reviewer_principal"] != PRINCIPAL:
+            raise PromotionRejected("approval has the wrong reviewer principal")
+        try:
+            issued = datetime.fromisoformat(approval["issued_at"].replace("Z", "+00:00"))
+            expires = datetime.fromisoformat(approval["expires_at"].replace("Z", "+00:00"))
+        except (AttributeError, ValueError) as exc:
+            raise PromotionRejected("invalid approval time") from exc
+        now = datetime.now(timezone.utc)
+        if issued.tzinfo is None or expires.tzinfo is None or issued > now or expires <= now or expires - issued > timedelta(days=30):
+            raise PromotionRejected("approval is stale or has an invalid validity window")
+        # Keep both checked descriptors open. Reopening either pathname would let
+        # a mutable parent replace the signer or signature after validation.
+        result = subprocess.run(
+            ["ssh-keygen", "-Y", "verify", "-f", f"/dev/fd/{signers_file.fileno()}",
+             "-I", PRINCIPAL, "-n", NAMESPACE, "-s", f"/dev/fd/{signature_file.fileno()}"],
+            input=raw, capture_output=True, check=False, timeout=10,
+            pass_fds=(signers_file.fileno(), signature_file.fileno()),
+        )
+        if result.returncode != 0:
+            raise PromotionRejected("human approval signature verification failed")
+        return PRINCIPAL, _digest(raw)
 
 
 def preflight(repo: Path, subject: str, *, approval_path: Path | None = None,
