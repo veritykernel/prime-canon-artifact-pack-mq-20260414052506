@@ -10,7 +10,7 @@ from pathlib import Path
 from promotion_preflight import PromotionRejected, SUBJECT
 
 MAX_RENDER = 16 * 1024 * 1024
-DEFAULT_STAGE_ROOT = Path("/Users/Shared/nuum-work/stage")
+DEFAULT_STAGE_ROOT = Path("/Users/Shared/prime-canon-stage")
 DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 
 
