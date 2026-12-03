@@ -19,9 +19,10 @@ import promotion_preflight
 from promotion_preflight import PromotionRejected, preflight
 import promote_nodes_and_current_state
 from publish_verified_subject import publish
+from check_publish_guard_usage import is_suspicious_publish_script
 from check_render_drift import check as check_drift
 from render_binding import compute_view_hash
-from secure_projection_path import stage_directory, write_rendered
+from secure_projection_path import DEFAULT_STAGE_ROOT, stage_directory, write_rendered
 
 
 SOURCE = Path(__file__).resolve().parents[2]
@@ -244,6 +245,16 @@ class PromotionPreflightTests(unittest.TestCase):
 
 
 class VerifiedPublicationTests(unittest.TestCase):
+    def test_private_default_and_direct_stage_paths_are_guarded(self):
+        configured = yaml.safe_load((SOURCE / "control" / "publish" / "publish-targets.default.yaml").read_text())[
+            "subjects"][SUBJECT]["rendered_markdown_path"]
+        self.assertEqual(DEFAULT_STAGE_ROOT, Path("/Users/Shared/prime-canon-stage"))
+        self.assertEqual(Path(configured), DEFAULT_STAGE_ROOT / f"{SUBJECT}.rendered.md")
+        for stage in ("/Users/Shared/prime-canon-stage", "/Users/Shared/nuum-work/stage"):
+            with self.subTest(stage=stage):
+                self.assertTrue(is_suspicious_publish_script(
+                    f"install -m 0644 packet.md {stage}/{SUBJECT}.rendered.md"))
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

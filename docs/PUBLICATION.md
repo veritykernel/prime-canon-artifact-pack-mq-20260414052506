@@ -1,7 +1,7 @@
 # Rendered publication
 
 Use `scripts/publish_rendered_subject.sh <subject-slug>` for the configured
-stage destination. The trusted stage root is `/Users/Shared/nuum-work/stage`;
+stage destination. The trusted stage root is `/Users/Shared/prime-canon-stage`;
 the repository configuration may select only that root's subject file. The
 target directory must already exist. The guard accepts only this verified
 publisher or its no-effect dry run.
