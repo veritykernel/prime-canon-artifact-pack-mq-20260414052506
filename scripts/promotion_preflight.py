@@ -30,12 +30,20 @@ class PromotionRejected(ValueError):
     pass
 
 
+def _nofollow_flag() -> int:
+    nofollow = getattr(os, "O_NOFOLLOW", None)
+    if os.name != "posix" or not isinstance(nofollow, int) or nofollow == 0:
+        raise PromotionRejected("descriptor-safe approval verification is unavailable")
+    return nofollow
+
+
 def _bytes(repo: Path, path: Path) -> bytes:
+    nofollow = _nofollow_flag()
     if not path.resolve().is_relative_to(repo.resolve()):
         raise PromotionRejected(f"path escapes repository: {path}")
     if path.is_symlink():
         raise PromotionRejected(f"symlink input: {path}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | nofollow
     try:
         fd = os.open(path, flags)
     except OSError as exc:
@@ -65,11 +73,14 @@ def _digest(raw: bytes) -> str:
 
 
 def _external_file(path: Path, repo: Path, *, root_owned: bool) -> BinaryIO:
+    nofollow = _nofollow_flag()
+    if not Path("/dev/fd").is_dir():
+        raise PromotionRejected("descriptor-safe approval verification is unavailable")
     if path.is_symlink() or path.resolve().is_relative_to(repo.resolve()):
         raise PromotionRejected(f"approval material must be a regular file outside the repository: {path}")
     try:
         # Nonblocking open lets fstat reject a substituted FIFO without hanging.
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | nofollow)
     except OSError as exc:
         raise PromotionRejected(f"missing approval material: {path}") from exc
     try:

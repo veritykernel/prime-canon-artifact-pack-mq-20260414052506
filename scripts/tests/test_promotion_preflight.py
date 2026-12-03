@@ -15,6 +15,7 @@ from pathlib import Path
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import promotion_preflight
 from promotion_preflight import PromotionRejected, preflight
 import promote_nodes_and_current_state
 from publish_verified_subject import publish
@@ -176,6 +177,11 @@ class PromotionPreflightTests(unittest.TestCase):
 
         with patch("promotion_preflight.subprocess.run", side_effect=swap_then_verify):
             with self.assertRaisesRegex(PromotionRejected, "signature verification failed"):
+                self.check()
+
+    def test_missing_nofollow_fails_closed(self):
+        with patch.object(promotion_preflight.os, "O_NOFOLLOW", 0):
+            with self.assertRaisesRegex(PromotionRejected, "descriptor-safe approval verification"):
                 self.check()
 
     def test_no_approval_fails_closed(self):
