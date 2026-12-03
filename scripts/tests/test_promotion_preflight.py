@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -153,6 +154,29 @@ class PromotionPreflightTests(unittest.TestCase):
         self.approval.write_text(json.dumps(body, sort_keys=True))
         with self.assertRaisesRegex(PromotionRejected, "signature verification failed"):
             self.check()
+
+    def test_replaced_signer_path_cannot_authorize_another_key(self):
+        self.make_policy_ready()
+        self.sign()
+        attacker = self.root / "attacker_key"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(attacker)],
+                       check=True, capture_output=True)
+        self.root.joinpath("approval.json.sig").unlink()
+        subprocess.run(["ssh-keygen", "-Y", "sign", "-f", str(attacker),
+                        "-n", "prime-canon-promotion-v1", str(self.approval)],
+                       check=True, capture_output=True)
+        attacker_signers = self.root / "attacker_signers"
+        attacker_signers.write_text("human:reviewer " + attacker.with_suffix(".pub").read_text())
+        actual_run = subprocess.run
+
+        def swap_then_verify(*args, **kwargs):
+            if args[0][:3] == ["ssh-keygen", "-Y", "verify"]:
+                os.replace(attacker_signers, self.signers)
+            return actual_run(*args, **kwargs)
+
+        with patch("promotion_preflight.subprocess.run", side_effect=swap_then_verify):
+            with self.assertRaisesRegex(PromotionRejected, "signature verification failed"):
+                self.check()
 
     def test_no_approval_fails_closed(self):
         with self.assertRaisesRegex(PromotionRejected, "external signed human approval"):
